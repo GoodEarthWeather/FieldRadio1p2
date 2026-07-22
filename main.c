@@ -47,6 +47,7 @@ int main(void) {
     nvsVarInitialize();
     nvsVarRead();  // read nvs variables into nvsVar
     cwMemInitialize();
+    //si5351FreqOut = BAND_15M_LOWER;
     wpm = nvsVar.cwSpeed;
     qskDelay = nvsVar.qsk;
     paddleOrientation = nvsVar.paddleConfig;
@@ -56,6 +57,24 @@ int main(void) {
     selectedFilter = nvsVar.selectedFilter;
     selectedSideband = nvsVar.selectedSideband;
 
+    switch (selectedBand)
+    {
+    case BAND_40M :
+        si5351FreqOut = nvsVar.lastFreq_40M;
+        break;
+    case BAND_30M :
+        si5351FreqOut = nvsVar.lastFreq_30M;
+        break;
+    case BAND_20M :
+        si5351FreqOut = nvsVar.lastFreq_20M;
+        break;
+    case BAND_17M :
+        si5351FreqOut = nvsVar.lastFreq_17M;
+        break;
+    case BAND_15M :
+        si5351FreqOut = nvsVar.lastFreq_15M;
+        break;
+    }
     selectedMem = MEM1;
 
     initQSKTimer(qskDelay);  // initialize for 150ms delay
@@ -86,12 +105,6 @@ int main(void) {
     cwMsgState = DISABLED;
 
     updateDisplay(MODE_DISPLAY);
-
-    // set initial si5351 clock to 7MHz
-    //si5351FreqOut = BAND_40M_LOWER;
-    //si5351_set_RX_freq(si5351FreqOut);
-    //si5351_set_TX_freq(si5351FreqOut);
-
     // now unmute audio
     audioState = UNMUTE;
     selectAudioState(UNMUTE);
@@ -152,7 +165,29 @@ int main(void) {
                 nvsVarWrite();
             }
             else
+            {
                 updateFrequency();
+                switch (selectedBand)
+                {
+                case BAND_40M :
+                    nvsVar.lastFreq_40M = si5351FreqOut;
+                    break;
+                case BAND_30M :
+                    nvsVar.lastFreq_30M = si5351FreqOut;
+                    break;
+                case BAND_20M :
+                    nvsVar.lastFreq_20M = si5351FreqOut;
+                    break;
+                case BAND_17M :
+                    nvsVar.lastFreq_17M = si5351FreqOut;
+                    break;
+                case BAND_15M :
+                    nvsVar.lastFreq_15M = si5351FreqOut;
+                    break;
+                }
+                nvsVarWrite();
+            }
+
         }
 
         // check buttons
@@ -189,6 +224,7 @@ int main(void) {
         case BTN_PRESSED_FILTER_SELECT :
             (selectedFilter == CW_FILTER) ? (selectedFilter = SSB_FILTER) : (selectedFilter = CW_FILTER);
             nvsVar.selectedFilter = selectedFilter;
+            nvsVarWrite();
             selectFilter();
             buttonPressed = BTN_PRESSED_NONE;
             break;
@@ -233,13 +269,14 @@ int main(void) {
                 receiveMode = RXMODE_LSB;
                 selectedSideband = LOWER_SIDEBAND;
             }
-            else
+            else // CW mode
             {
                 receiveMode = RXMODE_USB;
                 selectedSideband = UPPER_SIDEBAND;
             }
             nvsVar.receiveMode = receiveMode;
             nvsVar.selectedSideband = selectedSideband;
+            nvsVarWrite();
             selectAudioState(MUTE);
             selectSideband();
             updateDisplay(MODE_DISPLAY);
@@ -308,7 +345,6 @@ void selectBand(void)
     switch (selectedBand)
     {
     case BAND_40M :
-        nvsVar.lastFreq_15M = si5351FreqOut;
         GPIO_setOutputHighOnPin(BAND_40M_SELECT);
         GPIO_setOutputLowOnPin(BAND_30M_SELECT);
         GPIO_setOutputLowOnPin(BAND_20M_SELECT);
@@ -317,15 +353,12 @@ void selectBand(void)
         si5351FreqOut = nvsVar.lastFreq_40M;
         si5351_set_RX_freq(si5351FreqOut);
         si5351_set_TX_freq(si5351FreqOut);
-        selectedSideband = LOWER_SIDEBAND;
-        nvsVar.selectedSideband = LOWER_SIDEBAND;
-        selectSideband();
         maxBandFreq = BAND_40M_UPPER;
         minBandFreq = BAND_40M_LOWER;
         nvsVar.selectedBand = BAND_40M;
+        nvsVarWrite();
         break;
     case BAND_30M :
-        nvsVar.lastFreq_40M = si5351FreqOut;
         GPIO_setOutputLowOnPin(BAND_40M_SELECT);
         GPIO_setOutputHighOnPin(BAND_30M_SELECT);
         GPIO_setOutputLowOnPin(BAND_20M_SELECT);
@@ -334,15 +367,12 @@ void selectBand(void)
         si5351FreqOut = nvsVar.lastFreq_30M;
         si5351_set_RX_freq(si5351FreqOut);
         si5351_set_TX_freq(si5351FreqOut);
-        selectedSideband = UPPER_SIDEBAND;
-        nvsVar.selectedSideband = UPPER_SIDEBAND;
-        selectSideband();
         maxBandFreq = BAND_30M_UPPER;
         minBandFreq = BAND_30M_LOWER;
         nvsVar.selectedBand = BAND_30M;
+        nvsVarWrite();
         break;
     case BAND_20M :
-        nvsVar.lastFreq_30M = si5351FreqOut;
         GPIO_setOutputLowOnPin(BAND_40M_SELECT);
         GPIO_setOutputLowOnPin(BAND_30M_SELECT);
         GPIO_setOutputHighOnPin(BAND_20M_SELECT);
@@ -351,15 +381,12 @@ void selectBand(void)
         si5351FreqOut = nvsVar.lastFreq_20M;
         si5351_set_RX_freq(si5351FreqOut);
         si5351_set_TX_freq(si5351FreqOut);
-        selectedSideband = UPPER_SIDEBAND;
-        nvsVar.selectedSideband = UPPER_SIDEBAND;
-        selectSideband();
         maxBandFreq = BAND_20M_UPPER;
         minBandFreq = BAND_20M_LOWER;
         nvsVar.selectedBand = BAND_20M;
+        nvsVarWrite();
         break;
     case BAND_17M :
-        nvsVar.lastFreq_20M = si5351FreqOut;
         GPIO_setOutputLowOnPin(BAND_40M_SELECT);
         GPIO_setOutputLowOnPin(BAND_30M_SELECT);
         GPIO_setOutputLowOnPin(BAND_20M_SELECT);
@@ -368,15 +395,12 @@ void selectBand(void)
         si5351FreqOut = nvsVar.lastFreq_17M;
         si5351_set_RX_freq(si5351FreqOut);
         si5351_set_TX_freq(si5351FreqOut);
-        selectedSideband = UPPER_SIDEBAND;
-        nvsVar.selectedSideband = UPPER_SIDEBAND;
-        selectSideband();
         maxBandFreq = BAND_17M_UPPER;
         minBandFreq = BAND_17M_LOWER;
         nvsVar.selectedBand = BAND_17M;
+        nvsVarWrite();
         break;
     case BAND_15M :
-        nvsVar.lastFreq_17M = si5351FreqOut;
         GPIO_setOutputLowOnPin(BAND_40M_SELECT);
         GPIO_setOutputLowOnPin(BAND_30M_SELECT);
         GPIO_setOutputLowOnPin(BAND_20M_SELECT);
@@ -385,12 +409,13 @@ void selectBand(void)
         si5351FreqOut = nvsVar.lastFreq_15M;
         si5351_set_RX_freq(si5351FreqOut);
         si5351_set_TX_freq(si5351FreqOut);
-        selectedSideband = UPPER_SIDEBAND;
-        nvsVar.selectedSideband = UPPER_SIDEBAND;
-        selectSideband();
+        //selectedSideband = UPPER_SIDEBAND;
+        //nvsVar.selectedSideband = UPPER_SIDEBAND;
+        //selectSideband();
         maxBandFreq = BAND_15M_UPPER;
         minBandFreq = BAND_15M_LOWER;
         nvsVar.selectedBand = BAND_15M;
+        nvsVarWrite();
         break;
     default :
         break;
@@ -398,7 +423,7 @@ void selectBand(void)
     // reset menu function
     ritState = DISABLED;
     ritOffset = 0;
-    receiveMode = RXMODE_CW;
+    //receiveMode = RXMODE_CW;
     initADC(BATTERY_MEASUREMENT);
     selectedMenuFunction = MENU_FUNCTION_BATVOLTAGE;
     updateDisplay(BAND_DISPLAY);
