@@ -6,167 +6,227 @@
  */
 
 #include "main.h"
+
 uint8_t volatile buttonPressed;
+static volatile uint16_t g_pendingButtonMask = 0;
+#define DEBOUNCE_MS   25
+#define NUM_BUTTONS (sizeof(buttonTable) / sizeof(buttonTable[0]))
+static volatile uint16_t g_pendingMask[4] = {0, 0, 0, 0};  // P2, P3, P4, P5
+typedef void (*ButtonHandler_t)(void);
+extern uint8_t encoderCWCount, encoderCCWCount;
+extern uint8_t txKeyState;
+extern uint8_t keyStateChanged;
 
-// Port 4 interrupt service routine
-#pragma vector=PORT4_VECTOR
-__interrupt void Port_4(void)
+static void handle_menu_button(void);
+static void handle_dit_key(void);
+static void handle_dah_key(void);
+static void handle_encoder_a(void);
+static void handle_encoder_switch(void);
+static void handle_memory_button(void);
+static void handle_txmode_button(void);
+static void handle_band_select_button(void);
+static void handle_mute_button(void);
+static void handle_filter_select_button(void);
+static void handle_rxmode_button(void);
+static void handle_digit_select_button(void);
+static void handle_spot_button(void);
+static void handle_straight_key_button(void);
+
+
+typedef struct {
+    uint8_t          port;       // driverlib port macro, e.g. GPIO_PORT_P2
+    uint8_t          portIndex;  // index into g_pendingMask[]: 0=P2, 1=P3, 2=P4, 3=P5
+    uint16_t         pin;        // GPIO_PINx
+    ButtonHandler_t  handler;    // function to call on confirmed press
+} ButtonConfig_t;
+
+static const ButtonConfig_t buttonTable[] = {
+    { GPIO_PORT_P4, 2, GPIO_PIN0, handle_menu_button  },
+    { GPIO_PORT_P4, 2, GPIO_PIN1, handle_dit_key  },
+    { GPIO_PORT_P4, 2, GPIO_PIN2, handle_dah_key  },
+    { GPIO_PORT_P4, 2, GPIO_PIN5, handle_encoder_a  },
+    { GPIO_PORT_P4, 2, GPIO_PIN6, handle_encoder_switch  },
+    { GPIO_PORT_P5, 3, GPIO_PIN2, handle_memory_button  },
+    { GPIO_PORT_P5, 3, GPIO_PIN7, handle_txmode_button  },
+    { GPIO_PORT_P3, 1, GPIO_PIN1, handle_band_select_button  },
+    { GPIO_PORT_P3, 1, GPIO_PIN3, handle_mute_button  },
+    { GPIO_PORT_P3, 1, GPIO_PIN4, handle_filter_select_button  },
+    { GPIO_PORT_P3, 1, GPIO_PIN7, handle_rxmode_button  },
+    { GPIO_PORT_P2, 0, GPIO_PIN3, handle_digit_select_button  },
+    { GPIO_PORT_P2, 0, GPIO_PIN4, handle_spot_button  },
+    { GPIO_PORT_P2, 0, GPIO_PIN7, handle_straight_key_button  },
+};
+
+void startDebounceTimer(void)
 {
-    extern uint8_t encoderCWCount, encoderCCWCount;
-    extern uint8_t iambicMode;
-    switch(__even_in_range(P4IV,16))
-    {
-      case  0: break;                         // Vector  0:  No interrupt
-      case  2:
-          // P4.0 = Menu button
-          buttonPressed = BTN_PRESSED_MENU;
-          GPIO_clearInterrupt(BTN_MENU);
+    uint16_t compareValue = (uint16_t)(DEBOUNCE_MS * 32.768);
 
-          break;                         // Vector  2:  Port 4 Bit 0
-      case  4:
-          // P4.1 = Dit key
-          GPIO_clearInterrupt(DIT_KEY);
-          buttonPressed = BTN_PRESSED_DIT;
-          break;                         // Vector  4:  Port 4 Bit 1
-      case  6:
-          // P4.1 = Dah key
-          GPIO_clearInterrupt(DAH_KEY);
-          buttonPressed = BTN_PRESSED_DAH;
-          break;                         // Vector  6:  Port 4 Bit 2
-      case  8: break;                         // Vector  8:  Port 4 Bit 3
-      case  10: break;                         // Vector  10:  Port 4 Bit 4
-      case  12:
-          // P4.5 = Encoder A
-          // now get encoder state
-          if (GPIO_getInputPinValue(ENCODER_A) != GPIO_getInputPinValue(ENCODER_B))
-          {
-              encoderCWCount++;
-          } else {
-              encoderCCWCount++;
-          }
-          GPIO_clearInterrupt(ENCODER_A);
-          // now toggle interrupt edge
-          P4IES ^= BIT5;
-          break;                         // Vector  12:  Port 4 Bit 5
-      case  14:
-          // P4.6 = Encoder button
-          buttonPressed = BTN_PRESSED_ENCODER;
-          GPIO_clearInterrupt(ENCODER_SWITCH);
-          break;                         // Vector  14:  Port 4 Bit 6
-      case  16: break;                         // Vector  16:  Port 4 Bit 7
-      default: break;
+    Timer_A_stop(TIMER_A1_BASE);   // reclaim TA1 - safe per your timing guarantee
+
+    Timer_A_initContinuousModeParam initContParam = {0};
+    initContParam.clockSource              = TIMER_A_CLOCKSOURCE_ACLK;
+    initContParam.clockSourceDivider       = TIMER_A_CLOCKSOURCE_DIVIDER_1;
+    initContParam.timerInterruptEnable_TAIE = TIMER_A_TAIE_INTERRUPT_DISABLE;
+    initContParam.timerClear               = TIMER_A_DO_CLEAR;
+    initContParam.startTimer               = false;
+    Timer_A_initContinuousMode(TIMER_A1_BASE, &initContParam);
+
+    Timer_A_clearCaptureCompareInterrupt(TIMER_A1_BASE, TIMER_A_CAPTURECOMPARE_REGISTER_1);
+
+    Timer_A_initCompareModeParam initCompParam = {0};
+    initCompParam.compareRegister        = TIMER_A_CAPTURECOMPARE_REGISTER_1;
+    initCompParam.compareInterruptEnable = TIMER_A_CAPTURECOMPARE_INTERRUPT_ENABLE;
+    initCompParam.compareOutputMode      = TIMER_A_OUTPUTMODE_OUTBITVALUE;
+    initCompParam.compareValue           = compareValue;
+    Timer_A_initCompareMode(TIMER_A1_BASE, &initCompParam);
+
+    Timer_A_startCounter(TIMER_A1_BASE, TIMER_A_CONTINUOUS_MODE);
+}
+
+static void ButtonPort_ISR_Common(uint8_t port, uint8_t portIndex)
+{
+    uint16_t status = GPIO_getInterruptStatus(port, 0xFFFF);
+
+    if (status)
+    {
+        GPIO_disableInterrupt(port, status);
+        GPIO_clearInterrupt(port, status);
+        g_pendingMask[portIndex] |= status;
+
+        startDebounceTimer();   // (re)start the shared TA1/CCR1 debounce window
     }
 }
 
-// Port 5 interrupt service routine
-#pragma vector=PORT5_VECTOR
-__interrupt void Port_5(void)
+#pragma vector = PORT2_VECTOR
+__interrupt void PORT2_ISR(void) { ButtonPort_ISR_Common(GPIO_PORT_P2, 0); }
+
+#pragma vector = PORT3_VECTOR
+__interrupt void PORT3_ISR(void) { ButtonPort_ISR_Common(GPIO_PORT_P3, 1); }
+
+#pragma vector = PORT4_VECTOR
+__interrupt void PORT4_ISR(void) { ButtonPort_ISR_Common(GPIO_PORT_P4, 2); }
+
+#pragma vector = PORT5_VECTOR
+__interrupt void PORT5_ISR(void) { ButtonPort_ISR_Common(GPIO_PORT_P5, 3); }
+
+#if defined(__TI_COMPILER_VERSION__) || defined(__IAR_SYSTEMS_ICC__)
+#pragma vector=TIMER1_A1_VECTOR
+__interrupt
+#elif defined(__GNUC__)
+__attribute__((interrupt(TIMER1_A1_VECTOR)))
+#endif
+void TIMER1_A1_ISR(void)
 {
-    switch(__even_in_range(P5IV,16))
+    switch (__even_in_range(TA1IV, TA1IV_TAIFG))
     {
-      case  0: break;                         // Vector  0:  No interrupt
-      case  2: break;                         // Vector  2:  Port 5 Bit 0
-      case  4: break;                         // Vector  4:  Port 5 Bit 1
-      case  6:
-          // P5.2 = Memory button
-          buttonPressed = BTN_PRESSED_MEMORY;
-          GPIO_clearInterrupt(BTN_MEMORY);
-          break;                         // Vector  6:  Port 5 Bit 2
-      case  8: break;                         // Vector  8:  Port 5 Bit 3
-      case  10: break;                         // Vector  10:  Port 5 Bit 4
-      case  12: break;                         // Vector  12:  Port 5 Bit 5
-      case  14: break;                         // Vector  14:  Port 5 Bit 6
-      case  16:
-          // P5.7 = TX Mode button
-          buttonPressed = BTN_PRESSED_TXMODE;
-          GPIO_clearInterrupt(BTN_TXMODE);
-          break;                         // Vector  16:  Port 5 Bit 7
-      default: break;
+        case TA1IV_TACCR1:   // debounce timeout
+        {
+            Timer_A_stop(TIMER_A1_BASE);
+            Timer_A_clearCaptureCompareInterrupt(TIMER_A1_BASE, TIMER_A_CAPTURECOMPARE_REGISTER_1);
+            Timer_A_disableCaptureCompareInterrupt(TIMER_A1_BASE, TIMER_A_CAPTURECOMPARE_REGISTER_1);
+
+            uint8_t i;
+            for (i = 0; i < NUM_BUTTONS; i++)
+            {
+                const ButtonConfig_t *btn = &buttonTable[i];
+
+                if (g_pendingMask[btn->portIndex] & btn->pin)
+                {
+                    if (GPIO_getInputPinValue(btn->port, btn->pin) == GPIO_INPUT_PIN_LOW)
+                        btn->handler();
+
+                    GPIO_clearInterrupt(btn->port, btn->pin);
+                    GPIO_enableInterrupt(btn->port, btn->pin);
+                }
+            }
+
+            g_pendingMask[0] = 0;
+            g_pendingMask[1] = 0;
+            g_pendingMask[2] = 0;
+            g_pendingMask[3] = 0;
+            break;
+        }
+
+        default:
+            break;
     }
 }
 
-// Port 3 interrupt service routine
-#pragma vector=PORT3_VECTOR
-__interrupt void Port_3(void)
+static void handle_menu_button(void)
 {
-    switch(__even_in_range(P3IV,16))
-    {
-      case  0: break;                         // Vector  0:  No interrupt
-      case  2: break;                         // Vector  2:  Port 3 Bit 0
-      case  4:
-          // P3.1 = Band Select button
-          buttonPressed = BTN_PRESSED_BAND_SELECT;
-          GPIO_clearInterrupt(BTN_BAND_SELECT);
-          break;                         // Vector  4:  Port 3 Bit 1
-      case  6: break;                         // Vector  6:  Port 3 Bit 2
-      case  8:
-          // P3.3 = MUTE button
-          buttonPressed = BTN_PRESSED_MUTE;
-          GPIO_clearInterrupt(BTN_MUTE);
-          break;                         // Vector  8:  Port 3 Bit 3
-      case  10:
-          // P3.4 = Filter Select button
-          buttonPressed = BTN_PRESSED_FILTER_SELECT;
-          GPIO_clearInterrupt(BTN_FILTER_SELECT);
-          break;                         // Vector  10:  Port 3 Bit 4
-      case  12: break;                         // Vector  12:  Port 3 Bit 5
-      case  14: break;                         // Vector  14:  Port 3 Bit 6
-      case  16:
-          // P3.7 = RXMODE button
-          buttonPressed = BTN_PRESSED_RXMODE;
-          GPIO_clearInterrupt(BTN_RXMODE);
-          break;                         // Vector  16:  Port 3 Bit 7
-      default: break;
-    }
+    buttonPressed = BTN_PRESSED_MENU;
 }
-
-
-// Port 2 interrupt service routine
-#pragma vector=PORT2_VECTOR
-__interrupt void Port_2(void)
+static void handle_dit_key(void)
 {
-    extern uint8_t txKeyState;
-    extern uint8_t keyStateChanged;
-    switch(__even_in_range(P2IV,16))
-    {
-      case  0: break;                         // Vector  0:  No interrupt
-      case  2: break;                         // Vector  2:  Port 2 Bit 0
-      case  4: break;                         // Vector  4:  Port 2 Bit 1
-      case  6: break;                         // Vector  6:  Port 2 Bit 2
-      case  8:
-          // P2.3 = Digit select button
-          buttonPressed = BTN_PRESSED_DIGIT_SELECT;
-          GPIO_clearInterrupt(BTN_DIGIT_SELECT);
-          break;                         // Vector  8:  Port 2 Bit 3
-      case  10:
-          // P2.4 = Spot button
-          buttonPressed = BTN_PRESSED_SPOT;
-          GPIO_clearInterrupt(BTN_SPOT);
-          P2IES ^= BIT4;  // change interrupt edge to detect when key has been pressed/released
-          break;                         // Vector  10:  Port 2 Bit 4
-      case  12: break;                         // Vector  12:  Port 2 Bit 5
-      case  14: break;                         // Vector  14:  Port 2 Bit 6
-      case  16:
-          // P2.7 = straight key input - i.e. cw keyer input
-          keyStateChanged = 1;
-          if (txKeyState == TX_KEY_UP)
-          {
-              // key must have been pressed
-              txKeyState = TX_KEY_DOWN;  // to indicate key down
-              GPIO_clearInterrupt(STRAIGHT_KEY);
-              P2IES ^= BIT7;  // change interrupt edge to detect when key has been released
-          }
-          else
-          {
-              // key was released
-              txKeyState = TX_KEY_UP;  // to indicate key up
-              GPIO_clearInterrupt(STRAIGHT_KEY);
-              P2IES ^= BIT7;  // change interrupt edge to detect when key has been pressed
-          }
-
-          break;                         // Vector  16:  Port 2 Bit 7
-      default: break;
-    }
+    buttonPressed = BTN_PRESSED_DIT;
 }
+static void handle_dah_key(void)
+{
+    buttonPressed = BTN_PRESSED_DAH;
+}
+static void handle_encoder_a(void)
+{
+    if (GPIO_getInputPinValue(ENCODER_A) != GPIO_getInputPinValue(ENCODER_B))
+    {
+        encoderCWCount++;
+    } else {
+        encoderCCWCount++;
+    }
+    // now toggle interrupt edge
+    P4IES ^= BIT5;
+}
+static void handle_encoder_switch(void)
+{
+    buttonPressed = BTN_PRESSED_ENCODER;
+}
+static void handle_memory_button(void)
+{
+    buttonPressed = BTN_PRESSED_MEMORY;
+}
+static void handle_txmode_button(void)
+{
+    buttonPressed = BTN_PRESSED_TXMODE;
+}
+static void handle_band_select_button(void)
+{
+    buttonPressed = BTN_PRESSED_BAND_SELECT;
+}
+static void handle_mute_button(void)
+{
+    buttonPressed = BTN_PRESSED_MUTE;
+}
+static void handle_filter_select_button(void)
+{
+    buttonPressed = BTN_PRESSED_FILTER_SELECT;
+}
+static void handle_rxmode_button(void)
+{
+    buttonPressed = BTN_PRESSED_RXMODE;
+}
+static void handle_digit_select_button(void)
+{
+    buttonPressed = BTN_PRESSED_DIGIT_SELECT;
+}
+static void handle_spot_button(void)
+{
+    buttonPressed = BTN_PRESSED_SPOT;
+    P2IES ^= BIT4;  // change interrupt edge to detect when key has been pressed/released
+}
+static void handle_straight_key_button(void)
+{
+    keyStateChanged = 1;
+    if (txKeyState == TX_KEY_UP)
+    {
+        // key must have been pressed
+        txKeyState = TX_KEY_DOWN;  // to indicate key down
+        P2IES ^= BIT7;  // change interrupt edge to detect when key has been released
+    }
+    else
+    {
+        // key was released
+        txKeyState = TX_KEY_UP;  // to indicate key up
+        P2IES ^= BIT7;  // change interrupt edge to detect when key has been pressed
+    }
 
+}
 
